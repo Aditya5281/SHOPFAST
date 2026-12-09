@@ -1,0 +1,15 @@
+{
+  "environment": "dev",
+  "location": "eastus2",
+  "aks_admin_group_object_id": "${AKS_ADMIN_GROUP_OBJECT_ID}",
+  "alert_email": "dev-alerts@example.com",
+  "aks_system_vm_size": "Standard_D2ds_v5",
+  "aks_user_vm_size": "Standard_D2ds_v5",
+  "aks_user_min_count": 2,
+  "aks_user_max_count": 4,
+  "cosmos_max_throughput_per_db": 1000,
+  "appgw_min_capacity": 1,
+  "appgw_max_capacity": 3,
+  "deploy_agents": true,
+  "agent_ssh_public_key": "${AGENT_SSH_PUBLIC_KEY}"
+}

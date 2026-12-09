@@ -1,0 +1,16 @@
+{
+  "environment": "prod",
+  "location": "eastus2",
+  "aks_admin_group_object_id": "${AKS_ADMIN_GROUP_OBJECT_ID}",
+  "alert_email": "oncall@example.com",
+  "aks_system_vm_size": "Standard_D4ds_v5",
+  "aks_user_vm_size": "Standard_D4ds_v5",
+  "aks_user_min_count": 3,
+  "aks_user_max_count": 10,
+  "cosmos_max_throughput_per_db": 4000,
+  "cosmos_secondary_location": "",
+  "appgw_min_capacity": 2,
+  "appgw_max_capacity": 10,
+  "deploy_agents": true,
+  "agent_ssh_public_key": "${AGENT_SSH_PUBLIC_KEY}"
+}

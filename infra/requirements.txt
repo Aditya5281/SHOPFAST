@@ -1,0 +1,4 @@
+azure-identity>=1.17
+azure-core>=1.30
+azure-mgmt-resource>=26.0.0,<27   # ResourceManagementClient API used by shopfast_deploy/arm.py
+azure-mgmt-cosmosdb>=9.5
