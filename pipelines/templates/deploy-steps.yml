@@ -1,0 +1,91 @@
+# Deploys the Helm chart (from the checked-out commit) to one environment. Variables expected from the variable group:
+#   aksName, aksResourceGroup, acrLoginServer, keyVaultName, tenantId, workloadIdentityClientId
+#   optional: appHost (DNS name), tlsCertName (Key Vault certificate name), smokeTestUrl (e.g. http://<gateway-ip>)
+parameters:
+  - name: azureSubscription
+    type: string
+  - name: environmentName # dev | prod
+    type: string
+  - name: namespace
+    type: string
+    default: shopfast
+  - name: releaseName
+    type: string
+    default: shopfast
+
+steps:
+  - task: AzureCLI@2
+    displayName: Helm upgrade --install (atomic)
+    inputs:
+      azureSubscription: ${{ parameters.azureSubscription }}
+      scriptType: bash
+      scriptLocation: inlineScript
+      workingDirectory: $(Build.SourcesDirectory)
+      inlineScript: |
+        set -euo pipefail
+        NS="${{ parameters.namespace }}"
+        # Unset optional Azure DevOps variables stay as the literal text "$(name)" - treat those as empty
+        APP_HOST="$APP_HOST_RAW";      [[ "$APP_HOST" == \$\(* ]] && APP_HOST=""
+        TLS_CERT_NAME="$TLS_CERT_RAW"; [[ "$TLS_CERT_NAME" == \$\(* ]] && TLS_CERT_NAME=""
+
+        # Entra-only auth (AKS local accounts are disabled)
+        az aks get-credentials --resource-group "$(aksResourceGroup)" --name "$(aksName)" --overwrite-existing
+        kubelogin convert-kubeconfig -l azurecli
+
+        # Namespace with the "restricted" Pod Security Standard enforced
+        kubectl create namespace "$NS" --dry-run=client -o yaml | kubectl apply -f -
+        kubectl label namespace "$NS" \
+          pod-security.kubernetes.io/enforce=restricted \
+          pod-security.kubernetes.io/warn=restricted --overwrite
+
+        EXTRA=()
+        if [ -n "$APP_HOST" ]; then EXTRA+=(--set "ingress.host=$APP_HOST"); fi
+        if [ -n "$TLS_CERT_NAME" ]; then
+          EXTRA+=(--set ingress.tls.enabled=true --set "ingress.tls.keyVaultCertName=$TLS_CERT_NAME")
+        fi
+
+        # --atomic: on failure Helm rolls back to the previous good release automatically
+        helm upgrade --install "${{ parameters.releaseName }}" helm/shopfast \
+          --namespace "$NS" \
+          --values "helm/shopfast/values-${{ parameters.environmentName }}.yaml" \
+          --set "global.imageRegistry=$(acrLoginServer)" \
+          --set "global.imageTag=$(imageTag)" \
+          --set "global.keyVaultName=$(keyVaultName)" \
+          --set "global.tenantId=$(tenantId)" \
+          --set "global.workloadIdentityClientId=$(workloadIdentityClientId)" \
+          ${EXTRA[@]+"${EXTRA[@]}"} \
+          --atomic --wait --timeout 10m
+
+        helm history "${{ parameters.releaseName }}" --namespace "$NS" --max 5
+    env:
+      APP_HOST_RAW: $(appHost)
+      TLS_CERT_RAW: $(tlsCertName)
+
+  - task: AzureCLI@2
+    displayName: Verify rollout & smoke test
+    inputs:
+      azureSubscription: ${{ parameters.azureSubscription }}
+      scriptType: bash
+      scriptLocation: inlineScript
+      inlineScript: |
+        set -euo pipefail
+        NS="${{ parameters.namespace }}"
+        SMOKE_URL="$SMOKE_URL_RAW"; [[ "$SMOKE_URL" == \$\(* ]] && SMOKE_URL=""
+
+        az aks get-credentials --resource-group "$(aksResourceGroup)" --name "$(aksName)" --overwrite-existing
+        kubelogin convert-kubeconfig -l azurecli
+
+        for d in frontend user-service product-service order-service; do
+          kubectl -n "$NS" rollout status deploy/$d --timeout=300s
+        done
+        kubectl -n "$NS" get pods -o wide
+
+        if [ -n "$SMOKE_URL" ]; then
+          echo "Smoke testing $SMOKE_URL"
+          curl --fail --silent --show-error --retry 10 --retry-delay 10 --retry-all-errors "$SMOKE_URL/" -o /dev/null
+          curl --fail --silent --show-error --retry 5 --retry-delay 5 --retry-all-errors "$SMOKE_URL/api/products" | head -c 300; echo
+        else
+          echo "smokeTestUrl not set - skipping HTTP smoke test"
+        fi
+    env:
+      SMOKE_URL_RAW: $(smokeTestUrl)

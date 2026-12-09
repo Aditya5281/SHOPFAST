@@ -1,0 +1,126 @@
+# Default values are production-leaning. Environment overrides: values-dev.yaml / values-prod.yaml.
+# Values that come from the Azure deployment (registry, Key Vault, identity) are passed by the pipeline with --set.
+
+global:
+  imageRegistry: ""            # e.g. acrshopfastprodabc123.azurecr.io   (required)
+  imageTag: ""                 # build id set by the pipeline            (required)
+  keyVaultName: ""             # Key Vault holding the app secrets       (required)
+  tenantId: ""                 # Entra tenant id                         (required)
+  workloadIdentityClientId: "" # client id of the workload identity (infra output) (required)
+
+ingress:
+  enabled: true
+  className: azure-application-gateway   # AGIC add-on
+  host: ""                               # e.g. shop.example.com ; empty = match any host (IP access)
+  annotations: {}
+  tls:
+    enabled: false                       # set true once the certificate exists in Key Vault
+    secretName: shopfast-tls
+    keyVaultCertName: ""                 # name of the PEM certificate (cert+key) in Key Vault
+
+networkPolicy:
+  enabled: true
+  appgwSubnetCidr: 10.10.4.0/24          # Application Gateway subnet (ingress to the frontend)
+  peSubnetCidr: 10.10.5.0/24             # private endpoint subnet (Cosmos DB, port 10255)
+
+monitoring:
+  podMonitor:
+    enabled: true                        # Azure Monitor managed Prometheus scrapes /metrics of the services
+
+podSecurity:
+  runAsGroup: 1000
+
+services:
+  frontend:
+    image: shopfast/frontend
+    replicas: 2
+    port: 8080
+    runAsUser: 101                       # nginx-unprivileged
+    exposed: true                        # reachable from the Application Gateway
+    tlsCert: true                        # mounts the TLS cert from Key Vault when ingress.tls.enabled
+    metrics: false
+    env: {}
+    secrets: {}
+    probes: { liveness: /, readiness: / }
+    allowFrom: []
+    egress: { cosmos: false, services: [user-service, product-service, order-service] }
+    resources:
+      requests: { cpu: 50m, memory: 64Mi }
+      limits: { cpu: 300m, memory: 128Mi }
+    autoscaling: { enabled: true, minReplicas: 2, maxReplicas: 6, cpuUtilization: 70 }
+
+  user-service:
+    image: shopfast/user-service
+    replicas: 2
+    port: 3001
+    runAsUser: 1000
+    exposed: false
+    metrics: true
+    env:
+      NODE_ENV: production
+      PORT: "3001"
+      LOG_LEVEL: info
+      JWT_EXPIRES_IN: 1h
+      CORS_ORIGIN: "*"                   # same-origin via the frontend gateway; tighten to the site URL in prod
+    secrets:                             # ENV_VAR: key-vault-secret-name
+      MONGODB_URI: mongodb-uri-users
+      JWT_SECRET: jwt-secret
+      ADMIN_EMAIL: admin-email
+      ADMIN_PASSWORD: admin-password
+    probes: { liveness: /healthz, readiness: /readyz }
+    allowFrom: [frontend]
+    egress: { cosmos: true, services: [] }
+    resources:
+      requests: { cpu: 100m, memory: 128Mi }
+      limits: { cpu: 500m, memory: 256Mi }
+    autoscaling: { enabled: true, minReplicas: 2, maxReplicas: 8, cpuUtilization: 70 }
+
+  product-service:
+    image: shopfast/product-service
+    replicas: 2
+    port: 3002
+    runAsUser: 1000
+    exposed: false
+    metrics: true
+    env:
+      NODE_ENV: production
+      PORT: "3002"
+      LOG_LEVEL: info
+      CORS_ORIGIN: "*"
+    secrets:
+      MONGODB_URI: mongodb-uri-products
+      JWT_SECRET: jwt-secret
+      INTERNAL_API_KEY: internal-api-key
+    probes: { liveness: /healthz, readiness: /readyz }
+    allowFrom: [frontend, order-service]   # order-service calls /internal/* to reserve/release stock
+    egress: { cosmos: true, services: [] }
+    resources:
+      requests: { cpu: 100m, memory: 128Mi }
+      limits: { cpu: 500m, memory: 256Mi }
+    autoscaling: { enabled: true, minReplicas: 2, maxReplicas: 8, cpuUtilization: 70 }
+
+  order-service:
+    image: shopfast/order-service
+    replicas: 2
+    port: 3003
+    runAsUser: 1000
+    exposed: false
+    metrics: true
+    env:
+      NODE_ENV: production
+      PORT: "3003"
+      LOG_LEVEL: info
+      CORS_ORIGIN: "*"
+      PRODUCT_SERVICE_URL: http://product-service:3002
+      PRODUCT_SERVICE_TIMEOUT_MS: "5000"
+    secrets:
+      MONGODB_URI: mongodb-uri-orders
+      JWT_SECRET: jwt-secret
+      INTERNAL_API_KEY: internal-api-key
+    probes: { liveness: /healthz, readiness: /readyz }
+    allowFrom: [frontend]
+    egress: { cosmos: true, services: [product-service] }
+    resources:
+      requests: { cpu: 100m, memory: 128Mi }
+      limits: { cpu: 500m, memory: 256Mi }
+    autoscaling: { enabled: true, minReplicas: 2, maxReplicas: 8, cpuUtilization: 70 }

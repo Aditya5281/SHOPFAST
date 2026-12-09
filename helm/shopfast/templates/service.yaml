@@ -1,0 +1,19 @@
+{{- range $name, $svc := .Values.services }}
+{{- $ctx := dict "name" $name "svc" $svc "root" $ }}
+---
+# Service names are fixed (user-service, product-service, order-service) because the frontend's nginx proxies to them by name.
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "shopfast.labels" $ctx | nindent 4 }}
+spec:
+  type: ClusterIP
+  selector:
+    {{- include "shopfast.selectorLabels" $ctx | nindent 4 }}
+  ports:
+    - name: http
+      port: {{ $svc.port }}
+      targetPort: http
+{{- end }}

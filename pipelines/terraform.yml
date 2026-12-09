@@ -1,0 +1,163 @@
+# Infrastructure pipeline (Terraform): validate + plan -> approval -> apply.
+#
+# Prerequisites (one time):
+#   1. terraform/scripts/bootstrap-state.sh  -> creates the remote state storage account.
+#   2. Azure DevOps service connection "sc-shopfast-<env>" (Azure Resource Manager, Workload identity federation).
+#      Its identity needs on the subscription: Contributor + User Access Administrator,
+#      and Storage Blob Data Contributor on the state storage account.
+#   3. Variable group "shopfast-terraform" with:
+#        TF_STATE_RG                 e.g. rg-shopfast-tfstate
+#        TF_STATE_STORAGE            e.g. stshopfasttfstate<suffix>   (printed by bootstrap-state.sh)
+#        TF_STATE_CONTAINER          e.g. tfstate
+#        AKS_ADMIN_GROUP_OBJECT_ID   Entra group object id (AKS admins)
+#        AGENT_SSH_PUBLIC_KEY        (secret) SSH public key for the build agent VMs
+#   4. Azure DevOps Environment "shopfast-tf-<env>" with an Approval check (gates the Apply stage).
+#
+# The agent only talks to ARM (Key Vault secrets are written through azapi), so Microsoft-hosted agents work
+# even though the AKS cluster is private.
+
+trigger:
+  branches:
+    include: [main]
+  paths:
+    include: [terraform/*, pipelines/terraform.yml]
+
+pr: none
+
+parameters:
+  - name: environment
+    displayName: Environment
+    type: string
+    default: dev
+    values: [dev, prod]
+  - name: varFile
+    displayName: tfvars file (relative to terraform/)
+    type: string
+    default: env.tfvars
+  - name: destroy
+    displayName: Plan a destroy instead of an apply
+    type: boolean
+    default: false
+
+variables:
+  - group: shopfast-terraform
+  - name: serviceConnection
+    value: ${{ format('sc-shopfast-{0}', parameters.environment) }}
+  - name: tfVersion
+    value: 1.9.8
+  - name: tfDir
+    value: $(Build.SourcesDirectory)/terraform
+
+stages:
+  - stage: Plan
+    displayName: Validate & plan
+    jobs:
+      - job: Plan
+        pool: { vmImage: ubuntu-latest }
+        steps:
+          - checkout: self
+
+          - task: TerraformInstaller@1
+            displayName: Install Terraform $(tfVersion)
+            inputs:
+              terraformVersion: $(tfVersion)
+
+          - script: |
+              terraform fmt -check -recursive
+              terraform init -backend=false -input=false
+              terraform validate
+            workingDirectory: $(tfDir)
+            displayName: fmt + validate
+
+          - task: AzureCLI@2
+            displayName: Terraform init + plan
+            inputs:
+              azureSubscription: $(serviceConnection)
+              scriptType: bash
+              scriptLocation: inlineScript
+              workingDirectory: $(tfDir)
+              addSpnToEnvironment: true
+              inlineScript: |
+                set -euo pipefail
+                export ARM_USE_OIDC=true ARM_USE_AZUREAD=true
+                export ARM_CLIENT_ID="$servicePrincipalId" ARM_OIDC_TOKEN="$idToken" ARM_TENANT_ID="$tenantId"
+                export ARM_SUBSCRIPTION_ID="$(az account show --query id -o tsv)"
+
+                terraform init -input=false -reconfigure \
+                  -backend-config="resource_group_name=$(TF_STATE_RG)" \
+                  -backend-config="storage_account_name=$(TF_STATE_STORAGE)" \
+                  -backend-config="container_name=$(TF_STATE_CONTAINER)" \
+                  -backend-config="key=shopfast-${{ parameters.environment }}.tfstate" \
+                  -backend-config="use_azuread_auth=true"
+
+                DESTROY=""
+                if [ "${{ parameters.destroy }}" = "True" ]; then DESTROY="-destroy"; fi
+
+                terraform plan -input=false -lock-timeout=5m $DESTROY \
+                  -var-file="${{ parameters.varFile }}" \
+                  -var "environment=${{ parameters.environment }}" \
+                  -out=tfplan
+                terraform show -no-color tfplan > tfplan.txt
+            env:
+              TF_VAR_aks_admin_group_object_id: $(AKS_ADMIN_GROUP_OBJECT_ID)
+              TF_VAR_agent_ssh_public_key: $(AGENT_SSH_PUBLIC_KEY)
+
+          # The plan file can contain generated secrets: it is only passed to the Apply stage of this run.
+          - publish: $(tfDir)/tfplan
+            artifact: tfplan
+            displayName: Publish plan for apply
+
+          - publish: $(tfDir)/tfplan.txt
+            artifact: tfplan-readable
+            displayName: Publish human-readable plan (review before approving)
+
+  - stage: Apply
+    displayName: Apply
+    dependsOn: Plan
+    condition: succeeded()
+    jobs:
+      - deployment: Apply
+        pool: { vmImage: ubuntu-latest }
+        environment: shopfast-tf-${{ parameters.environment }} # add Approvals & checks here
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - checkout: self
+
+                - task: TerraformInstaller@1
+                  displayName: Install Terraform $(tfVersion)
+                  inputs:
+                    terraformVersion: $(tfVersion)
+
+                - download: current
+                  artifact: tfplan
+
+                - task: AzureCLI@2
+                  displayName: Terraform init + apply (saved plan)
+                  inputs:
+                    azureSubscription: $(serviceConnection)
+                    scriptType: bash
+                    scriptLocation: inlineScript
+                    workingDirectory: $(tfDir)
+                    addSpnToEnvironment: true
+                    inlineScript: |
+                      set -euo pipefail
+                      export ARM_USE_OIDC=true ARM_USE_AZUREAD=true
+                      export ARM_CLIENT_ID="$servicePrincipalId" ARM_OIDC_TOKEN="$idToken" ARM_TENANT_ID="$tenantId"
+                      export ARM_SUBSCRIPTION_ID="$(az account show --query id -o tsv)"
+
+                      terraform init -input=false -reconfigure \
+                        -backend-config="resource_group_name=$(TF_STATE_RG)" \
+                        -backend-config="storage_account_name=$(TF_STATE_STORAGE)" \
+                        -backend-config="container_name=$(TF_STATE_CONTAINER)" \
+                        -backend-config="key=shopfast-${{ parameters.environment }}.tfstate" \
+                        -backend-config="use_azuread_auth=true"
+
+                      # Applying the saved plan: Terraform refuses it if the state changed since the plan stage.
+                      terraform apply -input=false -lock-timeout=5m "$(Pipeline.Workspace)/tfplan/tfplan"
+
+                      terraform output -no-color
+                  env:
+                    TF_VAR_aks_admin_group_object_id: $(AKS_ADMIN_GROUP_OBJECT_ID)
+                    TF_VAR_agent_ssh_public_key: $(AGENT_SSH_PUBLIC_KEY)

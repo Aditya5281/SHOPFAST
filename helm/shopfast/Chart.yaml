@@ -1,0 +1,6 @@
+apiVersion: v2
+name: shopfast
+description: ShopFast e-commerce platform (frontend + user/product/order services) for AKS
+type: application
+version: 1.0.0
+appVersion: "1.0.0"

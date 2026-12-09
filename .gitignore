@@ -1,0 +1,19 @@
+node_modules/
+.env
+coverage/
+*.log
+dist/
+
+__pycache__/
+*.pyc
+.venv/
+infra/.out/
+infra/config/*.json
+!infra/config/*.example.json
+
+# Terraform
+terraform/.terraform/
+terraform/*.tfstate*
+terraform/*.tfplan
+terraform/backends/*.tfbackend
+terraform/crash.log

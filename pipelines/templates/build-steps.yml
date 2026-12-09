@@ -1,0 +1,39 @@
+# Builds the four images in the environment's private ACR (ACR Tasks, no Docker daemon needed on the agent)
+# and fails the run on fixable HIGH/CRITICAL vulnerabilities (Trivy) before anything is deployed.
+# Variables expected from the variable group: acrName, acrLoginServer.
+parameters:
+  - name: azureSubscription
+    type: string
+
+steps:
+  - task: AzureCLI@2
+    displayName: Build images (az acr build)
+    inputs:
+      azureSubscription: ${{ parameters.azureSubscription }}
+      scriptType: bash
+      scriptLocation: inlineScript
+      workingDirectory: $(Build.SourcesDirectory)
+      inlineScript: |
+        set -euo pipefail
+        build() { # <image-name> <context-dir>
+          az acr build --registry "$(acrName)" --image "shopfast/$1:$(imageTag)" "$2"
+        }
+        build frontend        frontend
+        build user-service    services/user-service
+        build product-service services/product-service
+        build order-service   services/order-service
+
+  - task: AzureCLI@2
+    displayName: Trivy scan (fail on fixable HIGH/CRITICAL)
+    inputs:
+      azureSubscription: ${{ parameters.azureSubscription }}
+      scriptType: bash
+      scriptLocation: inlineScript
+      inlineScript: |
+        set -euo pipefail
+        export TRIVY_USERNAME=00000000-0000-0000-0000-000000000000
+        export TRIVY_PASSWORD="$(az acr login --name "$(acrName)" --expose-token --output tsv --query accessToken)"
+        for svc in frontend user-service product-service order-service; do
+          trivy image --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1 \
+            "$(acrLoginServer)/shopfast/$svc:$(imageTag)"
+        done

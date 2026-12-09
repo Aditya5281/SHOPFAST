@@ -1,0 +1,13 @@
+# Production overrides (HA: 3 replicas minimum spread across the 3 zones).
+ingress:
+  host: ""            # set to your DNS name, e.g. shop.example.com (passed by the pipeline via --set ingress.host=...)
+
+services:
+  frontend:
+    autoscaling: { enabled: true, minReplicas: 3, maxReplicas: 10, cpuUtilization: 70 }
+  user-service:
+    autoscaling: { enabled: true, minReplicas: 3, maxReplicas: 10, cpuUtilization: 70 }
+  product-service:
+    autoscaling: { enabled: true, minReplicas: 3, maxReplicas: 12, cpuUtilization: 70 }
+  order-service:
+    autoscaling: { enabled: true, minReplicas: 3, maxReplicas: 12, cpuUtilization: 70 }

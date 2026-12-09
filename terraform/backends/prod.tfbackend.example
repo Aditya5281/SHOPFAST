@@ -1,0 +1,6 @@
+# Copy to prod.tfbackend (git-ignored) and fill in the values printed by scripts/bootstrap-state.sh.
+resource_group_name  = "rg-shopfast-tfstate"
+storage_account_name = "stshopfasttfstate<suffix>"
+container_name       = "tfstate"
+key                  = "shopfast-prod.tfstate"
+use_azuread_auth     = true

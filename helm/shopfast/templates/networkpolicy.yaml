@@ -1,0 +1,92 @@
+{{- if .Values.networkPolicy.enabled }}
+---
+# Zero-trust baseline: nothing in the namespace may send or receive traffic unless a policy below allows it.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny-all
+spec:
+  podSelector: {}
+  policyTypes: [Ingress, Egress]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-dns
+spec:
+  podSelector: {}
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+{{- range $name, $svc := .Values.services }}
+{{- $ctx := dict "name" $name "svc" $svc "root" $ }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "shopfast.labels" $ctx | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "shopfast.selectorLabels" $ctx | nindent 6 }}
+  policyTypes: [Ingress, Egress]
+  ingress:
+    # Azure Monitor managed Prometheus (ama-metrics, kube-system) scraping + kubelet-independent health traffic
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+      ports:
+        - protocol: TCP
+          port: {{ $svc.port }}
+    {{- if $svc.exposed }}
+    # Application Gateway -> pod (AGIC sends traffic straight to pod IPs from the gateway subnet)
+    - from:
+        - ipBlock:
+            cidr: {{ $.Values.networkPolicy.appgwSubnetCidr }}
+      ports:
+        - protocol: TCP
+          port: {{ $svc.port }}
+    {{- end }}
+    {{- if $svc.allowFrom }}
+    - from:
+        {{- range $svc.allowFrom }}
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: {{ . }}
+        {{- end }}
+      ports:
+        - protocol: TCP
+          port: {{ $svc.port }}
+    {{- end }}
+  egress:
+    {{- if $svc.egress.cosmos }}
+    # Cosmos DB for MongoDB via its private endpoint
+    - to:
+        - ipBlock:
+            cidr: {{ $.Values.networkPolicy.peSubnetCidr }}
+      ports:
+        - protocol: TCP
+          port: 10255
+    {{- end }}
+    {{- range $target := $svc.egress.services }}
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: {{ $target }}
+      ports:
+        - protocol: TCP
+          port: {{ (index $.Values.services $target).port }}
+    {{- end }}
+{{- end }}
+{{- end }}

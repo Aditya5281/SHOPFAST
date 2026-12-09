@@ -1,0 +1,8 @@
+ShopFast {{ .Chart.AppVersion }} deployed to namespace {{ .Release.Namespace }} (image tag {{ .Values.global.imageTag }}).
+
+Check rollout:
+  kubectl -n {{ .Release.Namespace }} get deploy,hpa,pods
+  kubectl -n {{ .Release.Namespace }} rollout status deploy/frontend
+
+Public entry point (Application Gateway):
+  kubectl -n {{ .Release.Namespace }} get ingress shopfast

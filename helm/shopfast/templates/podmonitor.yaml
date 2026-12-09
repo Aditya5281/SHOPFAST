@@ -1,0 +1,20 @@
+{{- if .Values.monitoring.podMonitor.enabled }}
+# Azure Monitor managed Prometheus: scrape /metrics (prom-client) of every pod labelled shopfast.io/metrics=true.
+apiVersion: azmonitoring.coreos.com/v1
+kind: PodMonitor
+metadata:
+  name: shopfast-services
+  labels:
+    app.kubernetes.io/part-of: shopfast
+spec:
+  selector:
+    matchLabels:
+      shopfast.io/metrics: "true"
+  namespaceSelector:
+    matchNames:
+      - {{ .Release.Namespace }}
+  podMetricsEndpoints:
+    - port: http
+      path: /metrics
+      interval: 30s
+{{- end }}

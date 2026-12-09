@@ -1,0 +1,139 @@
+# ShopFast application pipeline: CI (test, lint) -> dev (build, scan, deploy) -> prod (approval, build, scan, deploy).
+#
+# Prerequisites (see docs/azure-aks-deployment.md):
+#   - Agent pool "shopfast-agents" (VNet-joined VMSS: the AKS API server, ACR and Key Vault are private)
+#   - Service connections: sc-shopfast-dev, sc-shopfast-prod (Workload Identity federation, no stored secrets)
+#   - Variable groups: shopfast-dev, shopfast-prod (values come from the infra deployment outputs)
+#   - Environments: shopfast-dev, shopfast-prod (configure "Approvals and checks" on prod)
+#
+# Each environment has its own private ACR, so images are built (az acr build) and scanned (Trivy)
+# inside that environment's deploy job, from the same commit. Prod only builds after approval.
+
+trigger:
+  branches:
+    include: [main]
+  paths:
+    exclude: [docs/*, infra/*, pipelines/infra.yml, '*.md']
+
+pr:
+  branches:
+    include: [main]
+
+parameters:
+  - name: deployDev
+    displayName: Deploy to dev
+    type: boolean
+    default: true
+  - name: deployProd
+    displayName: Deploy to production (after dev)
+    type: boolean
+    default: true
+
+variables:
+  - name: agentPool
+    value: shopfast-agents
+  - name: imageTag
+    value: $(Build.BuildId)
+  - name: nodeVersion
+    value: 20.x
+
+stages:
+  # ------------------------------------------------------------------ CI: PRs and main (Microsoft-hosted agents)
+  - stage: CI
+    displayName: Test & validate
+    jobs:
+      - job: Backend
+        displayName: Test
+        pool: { vmImage: ubuntu-latest }
+        strategy:
+          matrix:
+            user-service: { service: user-service }
+            product-service: { service: product-service }
+            order-service: { service: order-service }
+        steps:
+          - task: NodeTool@0
+            inputs: { versionSpec: $(nodeVersion) }
+          - script: npm ci
+            workingDirectory: services/$(service)
+            displayName: Install
+          - script: npm test
+            workingDirectory: services/$(service)
+            displayName: Unit tests
+          - script: npm audit --omit=dev --audit-level=high
+            workingDirectory: services/$(service)
+            displayName: Dependency audit (high+)
+
+      - job: Frontend
+        displayName: Build frontend
+        pool: { vmImage: ubuntu-latest }
+        steps:
+          - task: NodeTool@0
+            inputs: { versionSpec: $(nodeVersion) }
+          - script: npm ci && npm run build
+            workingDirectory: frontend
+            displayName: Install & build
+          - script: npm audit --omit=dev --audit-level=high
+            workingDirectory: frontend
+            displayName: Dependency audit (high+)
+
+      - job: Charts
+        displayName: Lint Helm chart
+        pool: { vmImage: ubuntu-latest }
+        steps:
+          - script: |
+              curl -fsSL https://raw.githubusercontent.com/helm/helm/main/scripts/get-helm-3 | bash
+              SETS="--set global.imageRegistry=example.azurecr.io --set global.imageTag=lint --set global.keyVaultName=kv --set global.tenantId=t --set global.workloadIdentityClientId=c"
+              for env in dev prod; do
+                helm lint helm/shopfast -f helm/shopfast/values-$env.yaml $SETS
+                helm template shopfast helm/shopfast -f helm/shopfast/values-$env.yaml $SETS > /dev/null
+              done
+            displayName: helm lint + template
+
+  # ------------------------------------------------------------------ Dev
+  - ${{ if eq(parameters.deployDev, true) }}:
+      - stage: DeployDev
+        displayName: Dev
+        dependsOn: CI
+        condition: and(succeeded(), ne(variables['Build.Reason'], 'PullRequest'), eq(variables['Build.SourceBranch'], 'refs/heads/main'))
+        variables:
+          - group: shopfast-dev
+        pool: $(agentPool)
+        jobs:
+          - deployment: Dev
+            displayName: Build, scan & deploy (dev)
+            environment: shopfast-dev
+            strategy:
+              runOnce:
+                deploy:
+                  steps:
+                    - checkout: self
+                    - template: templates/build-steps.yml
+                      parameters: { azureSubscription: sc-shopfast-dev }
+                    - template: templates/deploy-steps.yml
+                      parameters: { azureSubscription: sc-shopfast-dev, environmentName: dev }
+
+  # ------------------------------------------------------------------ Prod (manual approval on the environment)
+  - ${{ if eq(parameters.deployProd, true) }}:
+      - stage: DeployProd
+        displayName: Production
+        dependsOn:
+          - CI
+          - ${{ if eq(parameters.deployDev, true) }}:
+              - DeployDev
+        condition: and(succeeded(), ne(variables['Build.Reason'], 'PullRequest'), eq(variables['Build.SourceBranch'], 'refs/heads/main'))
+        variables:
+          - group: shopfast-prod
+        pool: $(agentPool)
+        jobs:
+          - deployment: Prod
+            displayName: Build, scan & deploy (prod)
+            environment: shopfast-prod # add Approvals & checks (required reviewers, business hours) in Azure DevOps
+            strategy:
+              runOnce:
+                deploy:
+                  steps:
+                    - checkout: self
+                    - template: templates/build-steps.yml
+                      parameters: { azureSubscription: sc-shopfast-prod }
+                    - template: templates/deploy-steps.yml
+                      parameters: { azureSubscription: sc-shopfast-prod, environmentName: prod }
